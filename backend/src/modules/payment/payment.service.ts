@@ -262,6 +262,8 @@ export const paymentService = {
 
     await billService.updatePaymentStatus(String(payment.bill), { status: BILL_STATUS.COMPLETED }, actor, { suppressNotifications: true });
 
+    // COMPLETED is a terminal payment status — never re-entered for the same payment —
+    // so this notification is safe to dedupe strictly.
     await notificationService.notifyUser(
       { id: String(bill.createdBy), role: ROLES.DEPARTMENT_USER },
       {
@@ -271,6 +273,7 @@ export const paymentService = {
         relatedRecord: payment.id,
         notificationType: 'payment_completed',
         sender: actor.id,
+        dedupKey: `payment_completed:${payment.id}`,
       },
     );
 
@@ -282,6 +285,7 @@ export const paymentService = {
       relatedRecord: payment.id,
       notificationType: 'payment_completed',
       sender: actor.id,
+      dedupKey: `payment_completed:${payment.id}`,
     });
 
     // "Vendor (Future Ready)" notification intentionally not built — Vendor has no

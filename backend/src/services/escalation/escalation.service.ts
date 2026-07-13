@@ -14,7 +14,7 @@ import { User } from '@/modules/user/user.model';
 
 const HOUR_MS = 60 * 60 * 1000;
 
-async function runEscalationCheck(): Promise<void> {
+export async function runEscalationCheck(): Promise<void> {
   const now = Date.now();
 
   // ── Quotation escalation ──────────────────────────────────────────────────
@@ -28,6 +28,11 @@ async function runEscalationCheck(): Promise<void> {
       const ageMs = now - new Date(q.updatedAt).getTime();
       const ageHours = ageMs / HOUR_MS;
 
+      // dedupKey below is `escalation:<tier>:<quotationId>` (notifyUsers appends
+      // `:<receiverId>` per recipient) — a Director who already got the 24h notice for
+      // this quotation can never get it again, on the next hourly tick OR after a
+      // restart, since the unique index rejects the second insert at the DB level.
+      // This is the actual fix for "same notification resent on every server restart."
       if (ageHours >= 72) {
         // 72h+ — notify Super Admin
         const superAdmins = await notificationService.findActiveUsersByRole(ROLES.SUPER_ADMIN);
@@ -40,6 +45,7 @@ async function runEscalationCheck(): Promise<void> {
             notificationType: 'escalation',
             priority: 'critical',
             category: 'warning',
+            dedupKey: `escalation:72h:${q._id}`,
           });
         }
       } else if (ageHours >= 48) {
@@ -54,6 +60,7 @@ async function runEscalationCheck(): Promise<void> {
             notificationType: 'escalation',
             priority: 'high',
             category: 'warning',
+            dedupKey: `escalation:48h:${q._id}`,
           });
         }
       } else if (ageHours >= 24) {
@@ -68,6 +75,7 @@ async function runEscalationCheck(): Promise<void> {
             notificationType: 'escalation',
             priority: 'medium',
             category: 'warning',
+            dedupKey: `escalation:24h:${q._id}`,
           });
         }
       }

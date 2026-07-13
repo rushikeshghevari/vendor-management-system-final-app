@@ -186,6 +186,11 @@ async function notifyApproversOfSubmission(
     relatedRecord: String(quotation._id),
     notificationType,
     sender: actor.id,
+    // Only the initial draft→submitted transition is strictly one-shot-forever for a
+    // given quotation. 'quotation_resubmitted' can legitimately recur across multiple
+    // negotiation rounds, so it deliberately gets no dedupKey — each resubmission is a
+    // genuine new event, not a replay.
+    dedupKey: notificationType === 'quotation_submitted' ? `quotation_submitted:${quotation._id}` : undefined,
   });
 }
 
@@ -221,6 +226,7 @@ async function notifyOfDecision(
         relatedRecord,
         notificationType: 'quotation_rejected',
         sender: actor.id,
+        dedupKey: `quotation_rejected:${relatedRecord}`,
       },
     );
     return;
@@ -288,6 +294,7 @@ async function notifyOfDecision(
       relatedRecord,
       notificationType: 'quotation_approved',
       sender: actor.id,
+      dedupKey: `quotation_approved:${relatedRecord}`,
     },
   );
 }

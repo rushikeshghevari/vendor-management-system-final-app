@@ -121,6 +121,9 @@ export const purchaseOrderService = {
           module: 'purchase_order',
           relatedRecord: String(po._id),
           notificationType: 'po_generated',
+          // A PO can only ever be created once per Quotation (DB-unique-constrained), so
+          // this event is genuinely one-shot forever — safe to dedupe strictly.
+          dedupKey: `po_generated:${po._id}`,
         });
       }
     } catch { /* non-fatal */ }

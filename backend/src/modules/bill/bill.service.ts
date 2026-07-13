@@ -576,6 +576,10 @@ export const billService = {
         relatedRecord: String(bill._id),
         notificationType: 'po_bill_uploaded',
         sender: actor.id,
+        // submit() is the draft→submitted transition only, reachable exactly once per
+        // Bill (a corrected/returned bill goes through resubmit() instead) — safe to
+        // dedupe strictly.
+        dedupKey: `bill_uploaded:${bill._id}`,
       },
     ).catch(() => null);
 

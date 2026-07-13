@@ -74,6 +74,12 @@ export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
 export const PUSH_DELIVERY_STATUSES = ['pending', 'sent', 'failed'] as const;
 export type PushDeliveryStatus = (typeof PUSH_DELIVERY_STATUSES)[number];
 
+// Overall delivery lifecycle of the notification record itself — distinct from
+// `pushDeliveryStatus`, which only tracks the FCM push channel. `status` mirrors
+// isRead/isDelivered so both can be queried directly without recomputing from flags.
+export const NOTIFICATION_STATUSES = ['pending', 'sent', 'read', 'failed'] as const;
+export type NotificationStatus = (typeof NOTIFICATION_STATUSES)[number];
+
 export interface INotification extends Document {
   title: string;
   message: string;
@@ -95,6 +101,21 @@ export interface INotification extends Document {
   pushFailedAt?: Date;
   pushRetryCount: number;
   clickedAt?: Date;
+  // Delivery tracking (enterprise-grade idempotency — see notification.service.ts)
+  status: NotificationStatus;
+  isDelivered: boolean;
+  deliveryCount: number;
+  lastSentAt?: Date;
+  // Set only when a caller explicitly opts a notification into "send exactly once,
+  // ever" semantics (e.g. escalation:24h:<quotationId>:<receiverId>). A partial unique
+  // index below rejects a second insert with the same key at the database level, so a
+  // scheduler that re-derives "should I notify" from mutable business state on every
+  // run (or on every server restart) can never produce a duplicate.
+  dedupKey?: string;
+  // Follow-up reminder — the one deliberate exception to "send once": a single
+  // reminder fires at followUpDate, then followUpSent latches true forever.
+  followUpDate?: Date;
+  followUpSent: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -121,6 +142,13 @@ const notificationSchema = new Schema<INotification>(
     pushFailedAt:        { type: Date },
     pushRetryCount:      { type: Number, default: 0 },
     clickedAt:           { type: Date },
+    status:              { type: String, enum: NOTIFICATION_STATUSES, default: 'pending' },
+    isDelivered:         { type: Boolean, default: false },
+    deliveryCount:       { type: Number, default: 0 },
+    lastSentAt:          { type: Date },
+    dedupKey:            { type: String },
+    followUpDate:        { type: Date },
+    followUpSent:        { type: Boolean, default: false },
   },
   { timestamps: true },
 );
@@ -129,5 +157,16 @@ notificationSchema.index({ receiver: 1, isRead: 1, createdAt: -1 });
 notificationSchema.index({ receiver: 1, isArchived: 1, createdAt: -1 });
 notificationSchema.index({ receiver: 1, isPinned: 1, createdAt: -1 });
 notificationSchema.index({ receiver: 1, isDeleted: 1, createdAt: -1 });
+// Idempotency guard — a second insert with the same dedupKey is rejected by MongoDB
+// itself (E11000), so this holds even across concurrent requests or process restarts.
+// Partial (not sparse): only documents that actually set dedupKey participate, exactly
+// equivalent for a String field, and consistent with this codebase's other partial
+// unique indexes (see bill.model.ts) which use $exists rather than $ne (unsupported).
+notificationSchema.index(
+  { dedupKey: 1 },
+  { unique: true, partialFilterExpression: { dedupKey: { $exists: true } } },
+);
+// Reminder scheduler's query: due, not-yet-sent follow-ups.
+notificationSchema.index({ followUpDate: 1, followUpSent: 1 });
 
 export const Notification = model<INotification>('Notification', notificationSchema);

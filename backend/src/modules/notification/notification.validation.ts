@@ -23,3 +23,9 @@ export const broadcastSchema = z.object({
 });
 
 export type BroadcastInput = z.infer<typeof broadcastSchema>;
+
+export const scheduleFollowUpSchema = z.object({
+  followUpDate: z.string().datetime(),
+});
+
+export type ScheduleFollowUpInput = z.infer<typeof scheduleFollowUpSchema>;

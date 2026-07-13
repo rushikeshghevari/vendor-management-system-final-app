@@ -64,4 +64,13 @@ export const notificationController = {
     const notification = await notificationService.recordDelivery(req.params.id as string, req.user!);
     sendSuccess(res, notification, 'Delivery recorded');
   }),
+
+  scheduleFollowUp: catchAsync(async (req: Request, res: Response) => {
+    const notification = await notificationService.scheduleFollowUp(
+      req.params.id as string,
+      new Date(req.body.followUpDate as string),
+      req.user!,
+    );
+    sendSuccess(res, notification, 'Follow-up reminder scheduled');
+  }),
 };

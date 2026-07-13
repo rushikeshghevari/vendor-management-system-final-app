@@ -8,6 +8,7 @@ import { notificationController } from '@/modules/notification/notification.cont
 import {
   broadcastSchema,
   notificationListQuerySchema,
+  scheduleFollowUpSchema,
 } from '@/modules/notification/notification.validation';
 import { mongoIdParamSchema } from '@/utils/commonValidation';
 
@@ -439,6 +440,60 @@ router.patch('/:id/unpin',     validate({ params: mongoIdParamSchema() }), notif
  *         content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } }
  */
 router.patch('/:id/delivered', validate({ params: mongoIdParamSchema() }), notificationController.recordDelivery);
+/**
+ * @openapi
+ * /notifications/{id}/follow-up:
+ *   patch:
+ *     tags: [Notifications]
+ *     summary: Schedule a one-time follow-up reminder on a notification (the sole exception to "send once")
+ *     description: >
+ *       A single reminder fires at `followUpDate`, then is marked sent forever — it is
+ *       never resent, including across server restarts.
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [followUpDate]
+ *             properties:
+ *               followUpDate: { type: string, format: date-time }
+ *     responses:
+ *       200:
+ *         description: Follow-up reminder scheduled
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success: { type: boolean, example: true }
+ *                 message: { type: string }
+ *                 data:
+ *                   type: object
+ *                   properties:
+ *                     id: { type: string }
+ *                     followUpDate: { type: string, format: date-time }
+ *                     followUpSent: { type: boolean, example: false }
+ *       400:
+ *         description: Validation failed (invalid id or date)
+ *         content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } }
+ *       401:
+ *         description: Missing, invalid, or expired access token
+ *         content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } }
+ *       404:
+ *         description: Notification not found
+ *         content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } }
+ */
+router.patch(
+  '/:id/follow-up',
+  validate({ params: mongoIdParamSchema(), body: scheduleFollowUpSchema }),
+  notificationController.scheduleFollowUp,
+);
 /**
  * @openapi
  * /notifications/{id}:

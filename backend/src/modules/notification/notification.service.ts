@@ -1,6 +1,7 @@
 import { ROLES, type Role } from '@/constants/roles';
 import {
   Notification,
+  type INotification,
   type NotificationCategory,
   type NotificationModule,
   type NotificationPriority,
@@ -23,6 +24,14 @@ export interface NotificationPayload {
   priority?: NotificationPriority;
   category?: NotificationCategory;
   sender?: string;
+  /**
+   * Opt-in "send exactly once, ever" key (receiver id is appended automatically per
+   * recipient). Only set this for events that can never legitimately recur for the same
+   * record — e.g. `quotation_submitted:${quotationId}` — never for types with an intentional
+   * retry/correction/resubmit loop (AI re-verification, negotiation, correction cycles),
+   * where a second real send must not be silently swallowed.
+   */
+  dedupKey?: string;
 }
 
 export interface Receiver {
@@ -70,6 +79,55 @@ async function dispatchPush(
   }
 }
 
+/** True for a MongoDB/Mongoose duplicate-key error (E11000) — i.e. a dedupKey collision. */
+function isDuplicateKeyError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 11000;
+}
+
+function buildNotificationDoc(
+  receiver: Receiver,
+  payload: NotificationPayload,
+  dedupKey?: string,
+) {
+  return {
+    ...payload,
+    receiver: receiver.id,
+    receiverRole: receiver.role,
+    priority: payload.priority ?? 'medium',
+    category: payload.category ?? 'information',
+    dedupKey,
+    status: 'sent' as const,
+    isDelivered: true,
+    deliveryCount: 1,
+    lastSentAt: new Date(),
+  };
+}
+
+/**
+ * Creates one notification, honoring `dedupKey` idempotency when set: if a document
+ * with this exact key already exists, the insert is rejected by the unique index and
+ * this returns `{ doc: <the existing one>, isNew: false }` instead of throwing — the
+ * caller uses `isNew` to decide whether a push should fire (never re-push on a skip).
+ */
+async function createOnce(
+  receiver: Receiver,
+  payload: NotificationPayload,
+  dedupKey?: string,
+): Promise<{ doc: mongoose.HydratedDocument<INotification>; isNew: boolean }> {
+  try {
+    const doc: mongoose.HydratedDocument<INotification> = await Notification.create(
+      buildNotificationDoc(receiver, payload, dedupKey),
+    );
+    return { doc, isNew: true };
+  } catch (err) {
+    if (dedupKey && isDuplicateKeyError(err)) {
+      const existing = await Notification.findOne({ dedupKey });
+      if (existing) return { doc: existing, isNew: false };
+    }
+    throw err;
+  }
+}
+
 export const notificationService = {
   /** Bulk-inserts one in-app notification per receiver, then fires FCM push. */
   async notifyUsers(receivers: Receiver[], payload: NotificationPayload): Promise<void> {
@@ -82,22 +140,19 @@ export const notificationService = {
     const tokenMap = new Map<string, typeof userDocs[number]>();
     for (const u of userDocs) tokenMap.set(u._id.toString(), u);
 
-    const receiversWithTokens: ReceiverWithTokens[] = receivers.map((r) => ({
-      ...r,
-      fcmTokens: tokenMap.get(r.id)?.fcmTokens ?? [],
+    const created: { receiver: Receiver; id: mongoose.Types.ObjectId }[] = [];
+    for (const receiver of receivers) {
+      const dedupKey = payload.dedupKey ? `${payload.dedupKey}:${receiver.id}` : undefined;
+      const { doc, isNew } = await createOnce(receiver, payload, dedupKey);
+      if (isNew) created.push({ receiver, id: doc._id as mongoose.Types.ObjectId });
+    }
+    if (created.length === 0) return; // every recipient already had this exact notification
+
+    const receiversWithTokens: ReceiverWithTokens[] = created.map(({ receiver }) => ({
+      ...receiver,
+      fcmTokens: tokenMap.get(receiver.id)?.fcmTokens ?? [],
     }));
-
-    const inserted = await Notification.insertMany(
-      receivers.map((receiver) => ({
-        ...payload,
-        receiver: receiver.id,
-        receiverRole: receiver.role,
-        priority: payload.priority ?? 'medium',
-        category: payload.category ?? 'information',
-      })),
-    );
-
-    const ids = inserted.map((doc) => doc._id as mongoose.Types.ObjectId);
+    const ids = created.map((c) => c.id);
 
     // Fire-and-forget FCM push (never block the API response)
     dispatchPush(receiversWithTokens, payload, ids).catch((err) =>
@@ -106,13 +161,9 @@ export const notificationService = {
   },
 
   async notifyUser(receiver: Receiver, payload: NotificationPayload): Promise<void> {
-    const doc = await Notification.create({
-      ...payload,
-      receiver: receiver.id,
-      receiverRole: receiver.role,
-      priority: payload.priority ?? 'medium',
-      category: payload.category ?? 'information',
-    });
+    const dedupKey = payload.dedupKey ? `${payload.dedupKey}:${receiver.id}` : undefined;
+    const { doc, isNew } = await createOnce(receiver, payload, dedupKey);
+    if (!isNew) return; // already delivered — do not push again
 
     const userDoc = await User.findById(receiver.id).select('fcmTokens').lean();
     if (userDoc?.fcmTokens?.length) {
@@ -121,6 +172,62 @@ export const notificationService = {
         console.error('[push] dispatchPush error:', err),
       );
     }
+  },
+
+  /**
+   * Schedules the one allowed exception to "send once": a reminder that fires at a
+   * specific future time. Resets `followUpSent` so re-scheduling (e.g. pushing the date
+   * out) is safe even if a previous reminder on this notification already fired.
+   */
+  async scheduleFollowUp(id: string, followUpDate: Date, actor: Actor) {
+    const filter: Record<string, unknown> = { _id: id };
+    if (actor.role !== ROLES.SUPER_ADMIN) filter.receiver = actor.id;
+    const notification = await Notification.findOneAndUpdate(
+      filter,
+      { followUpDate, followUpSent: false },
+      { new: true },
+    );
+    if (!notification) throw ApiError.notFound('Notification not found');
+    return notification;
+  },
+
+  /**
+   * Reminder scheduler's core tick. Claims each due, not-yet-sent follow-up atomically
+   * (`findOneAndUpdate` filtering on `followUpSent: false` in the same operation that sets
+   * it true) so two overlapping ticks — or a tick that races a server restart — can never
+   * both claim the same reminder. Safe to call on every server boot: it only ever acts on
+   * documents whose `followUpSent` is still false, which a past successful run always flips.
+   */
+  async processFollowUpReminders(): Promise<number> {
+    const due = await Notification.find({
+      followUpDate: { $lte: new Date() },
+      followUpSent: false,
+      isDeleted: { $ne: true },
+    }).select('_id title message module relatedRecord receiver receiverRole');
+
+    let sent = 0;
+    for (const original of due) {
+      const claimed = await Notification.findOneAndUpdate(
+        { _id: original._id, followUpSent: false },
+        { followUpSent: true },
+        { new: true },
+      );
+      if (!claimed) continue; // another tick already claimed it
+
+      await notificationService.notifyUser(
+        { id: original.receiver.toString(), role: original.receiverRole },
+        {
+          title: 'Reminder',
+          message: `Reminder: ${original.title} — ${original.message}`,
+          module: original.module,
+          relatedRecord: String(original.relatedRecord),
+          notificationType: 'reminder',
+          dedupKey: `reminder:${original._id}`,
+        },
+      ).catch((err) => console.error('[reminder] notifyUser error:', err));
+      sent += 1;
+    }
+    return sent;
   },
 
   /** Every active user of a role — same idiom as quotation.service.ts's Director roster lookup. */
@@ -174,7 +281,7 @@ export const notificationService = {
   async markRead(id: string, actor: Actor) {
     const notification = await Notification.findOneAndUpdate(
       { _id: id, receiver: actor.id },
-      { isRead: true, clickedAt: new Date() },
+      { isRead: true, status: 'read', clickedAt: new Date() },
       { new: true },
     );
     if (!notification) throw ApiError.notFound('Notification not found');
@@ -184,7 +291,7 @@ export const notificationService = {
   async markAllRead(actor: Actor) {
     await Notification.updateMany(
       { receiver: actor.id, isRead: false },
-      { isRead: true },
+      { isRead: true, status: 'read' },
     );
   },
 

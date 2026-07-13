@@ -11,6 +11,7 @@ import { connectDB, disconnectDB } from '@/config/db';
 import { env } from '@/config/env';
 import { startEscalationScheduler, stopEscalationScheduler } from '@/services/escalation/escalation.service';
 import { startQueueProcessor, stopQueueProcessor } from '@/services/push/notificationQueue.service';
+import { startReminderScheduler, stopReminderScheduler } from '@/services/reminder/reminder.service';
 import { logger } from '@/utils/logger';
 
 function ensureUploadDirs(): void {
@@ -34,11 +35,13 @@ async function main(): Promise<void> {
 
   startEscalationScheduler();
   startQueueProcessor();
+  startReminderScheduler();
 
   const shutdown = async (signal: string) => {
     logger.info(`Received ${signal}, shutting down gracefully...`);
     stopEscalationScheduler();
     stopQueueProcessor();
+    stopReminderScheduler();
     server.close(async () => {
       await disconnectDB();
       process.exit(0);
