@@ -45,8 +45,9 @@ export function FilterChipsRow({ active, onChange }: Props) {
     <ScrollView
       horizontal
       showsHorizontalScrollIndicator={false}
-      className="mb-2"
-      contentContainerStyle={{ paddingHorizontal: 16, gap: 8 }}
+      className="mb-2 flex-none"
+      style={{ flexGrow: 0, flexShrink: 0 }}
+      contentContainerStyle={{ paddingHorizontal: 16, gap: 8, alignItems: 'center' }}
     >
       {QUICK_FILTERS.map((chip) => {
         const isActive = active === chip.id;
